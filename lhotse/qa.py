@@ -421,13 +421,13 @@ def validate_cut(c: Cut, read_data: bool = False) -> None:
                 validate_array(value, read_data=read_data)
             elif isinstance(value, TemporalArray):
                 validate_temporal_array(value, read_data=read_data)
-                if not isclose(c.duration, value.duration):
-                    logging.warning(
-                        f"MonoCut {c.id}: possibly mismatched "
-                        f"duration between cut ({c.duration}s) and temporal array "
-                        f"in custom field '{key}' (num_frames={value.num_frames} * "
-                        f"frame_shift={value.frame_shift} == duration={value.duration})."
-                    )
+                # if not isclose(c.duration, value.duration):
+                #     logging.warning(
+                #         f"MonoCut {c.id}: possibly mismatched "
+                #         f"duration between cut ({c.duration}s) and temporal array "
+                #         f"in custom field '{key}' (num_frames={value.num_frames} * "
+                #         f"frame_shift={value.frame_shift} == duration={value.duration})."
+                #     )
                 assert overlaps(c, value), (
                     f"MonoCut {c.id}: TemporalArray at custom field '{key}' "
                     "seems to have incorrect start time (the array with time span "
