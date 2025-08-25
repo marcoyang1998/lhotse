@@ -2217,9 +2217,10 @@ class CutSet(Serializable, AlgorithmMixin):
             # Introduce a sub-directory that starts with the first 3 characters of the cut's ID.
             # This allows to avoid filesystem performance problems related to storing
             # too many files in a single directory.
-            subdir = Path(storage_path) / cut.id[:3]
+            folder, wav = cut.id.rsplit("/", 1)
+            subdir = Path(storage_path) / folder
             subdir.mkdir(exist_ok=True, parents=True)
-            return subdir / (cut.id + "." + format)
+            return subdir / (wav + "." + format)
 
         # Non-parallel execution
         if executor is None and num_jobs == 1:
