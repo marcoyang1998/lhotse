@@ -89,7 +89,9 @@ class DynamicBucketingSampler(CutSampler):
         drop_last: bool = False,
         consistent_ids: bool = True,
         duration_bins: List[Seconds] = None,
-        num_cuts_for_bins_estimate: int = 10000,
+        duration_bins_weights: List[float] = None,
+        merge_buckets: bool = False,
+        num_cuts_for_bins_estimate: int = 20000,
         buffer_size: int = 20000,
         quadratic_duration: Optional[Seconds] = None,
         world_size: Optional[int] = None,
@@ -179,8 +181,10 @@ class DynamicBucketingSampler(CutSampler):
             assert list(duration_bins) == sorted(
                 duration_bins
             ), "Duration bins must be sorted ascendingly."
+            print(f"Using pre-defined duration bins instead of estimating it from the data")
             self.duration_bins = duration_bins
             self.num_buckets = len(duration_bins) + 1
+            self.duration_bins_weights = duration_bins_weights
         else:
             if constraint is None:
                 constraint = TimeConstraint(
@@ -188,12 +192,96 @@ class DynamicBucketingSampler(CutSampler):
                     max_cuts=self.max_cuts,
                     quadratic_duration=self.quadratic_duration,
                 )
-            self.duration_bins = estimate_duration_buckets(
+            duration_bins = estimate_duration_buckets(
                 islice(self.cuts[0], num_cuts_for_bins_estimate),
                 num_buckets=num_buckets,
                 constraint=constraint,
             )
+            if merge_buckets:
+                duration_bins, duration_bins_weights = self._merge_buckets(duration_bins)
+            self.duration_bins = duration_bins
+            self.duration_bins_weights = duration_bins_weights # don't pass pre-defined weights for estimated bins
+            warnings.warn(f"Duration bins: {duration_bins}")
+            warnings.warn(f"Duration bins weights: {duration_bins_weights}")
 
+    def _merge_buckets(self, edges: List[float]) -> Tuple[List[float], List[int]]:
+        """
+        输入:
+            edges: 非降序的边界列表，长度 L，表示 L+1 个 bucket：
+                (0, edges[0]), (edges[0], edges[1]), ..., (edges[-1], +inf)
+
+        处理:
+            - 将连续相同值 v 的 run（长度 r>=2）压缩为仅保留一对 (v,v)，
+            并把该零宽区间的 weight 设为 r-1。
+            - 其他正常区间的 weight 为 1。
+            - (0, edges[0]) 与 (edges[-1], +inf) 的 weight 恒为 1。
+
+        输出:
+            merged_edges: 合并后的边界（不再出现三连及以上重复值），长度 M
+            weights:      每个 bucket 的权重，长度 M+1
+                        顺序对应: (0, merged[0]),
+                                (merged[0], merged[1]), ...,
+                                (merged[-1], +inf)
+        """
+        # L=0 的特例：只有一个外部桶 (0, +inf)
+        if not edges:
+            return [], [1]
+
+        # 验证非降序（可按需关闭）
+        for i in range(1, len(edges)):
+            if edges[i] < edges[i-1]:
+                raise ValueError("edges 必须非降序")
+
+        # 统计相同值的连续 run
+        runs = []
+        cur = edges[0]
+        cnt = 1
+        for x in edges[1:]:
+            if x == cur:
+                cnt += 1
+            else:
+                runs.append((cur, cnt))
+                cur, cnt = x, 1
+        runs.append((cur, cnt))
+
+        merged = []
+        weights = []
+
+        # 先加入第一个边界，以及前置外部桶的权重=1
+        merged.append(runs[0][0])
+        weights.append(1)  # (0, merged[0])
+
+        # 逐个 run 处理
+        for idx, (v, r) in enumerate(runs):
+            if idx > 0:
+                # 与上一个 run 之间的正常区间 (prev, v) -> weight=1
+                merged.append(v)
+                weights.append(1)
+
+            if r >= 2:
+                # 压缩零宽区间，仅保留一对 (v,v)，其 weight = r-1
+                merged.append(v)
+                weights.append(r - 1)
+
+        # 尾部外部桶 (merged[-1], +inf) 的权重=1
+        weights.append(1)
+        
+        for i in range(len(merged) - 1):
+            if merged[i] == merged[i+1]:
+                # merged[i] = round(merged[i+1] - 0.01, 10) # TODO: check if this is smaller than the previous bin
+                tmp = round(merged[i+1] - 0.01, 10)
+                if i >= 1:
+                    tmp = max(0.5 * (merged[i-1] + merged[i]), tmp)
+                merged[i] = tmp
+                        
+                # merged[i+1] = round(merged[i+1] + 0.01, 10) # TODO: check if this is bigger than the previous bin
+                tmp = round(merged[i+1] + 0.01, 10)
+                if i + 2 < len(merged):
+                    tmp = min(0.5 * (merged[i+1] + merged[i+2]), tmp)
+                merged[i+1] = tmp
+
+        return merged, weights        
+    
     def state_dict(self) -> Dict[str, Any]:
         assert (
             self.constraint is None
@@ -291,6 +379,7 @@ class DynamicBucketingSampler(CutSampler):
             bucket_rng=bucket_rng,
             concurrent=self.concurrent,
             diagnostics=self.diagnostics,
+            duration_bins_weights=self.duration_bins_weights,
         )
         self.cuts_iter = iter(cuts_iter)
         return self
@@ -528,6 +617,7 @@ class DynamicBucketer:
         bucket_rng: random.Random = None,
         concurrent: bool = False,
         diagnostics: Optional[SamplingDiagnostics] = None,
+        duration_bins_weights: List[float] = None,
     ) -> None:
         self.cuts = cuts
         self.duration_bins = duration_bins
@@ -545,6 +635,9 @@ class DynamicBucketer:
         self.bucket_rng = bucket_rng
         self.shuffle = shuffle
         self.concurrent = concurrent
+        if duration_bins_weights is None:
+            duration_bins_weights = [1.0 for _ in range(len(duration_bins) + 1)]
+        self.duration_bins_weights = duration_bins_weights
 
         assert duration_bins == sorted(duration_bins), (
             f"Argument list for 'duration_bins' is expected to be in "
@@ -650,6 +743,7 @@ class DynamicBucketer:
             # * check which buckets are ready, and then use the RNG to select one of them.
             # * no guarantees about bucket selection sync across GPUs.
             ready_buckets = [b for b in self.buckets if self._is_ready(b)]
+            _bucket_weights = [w for w, b in zip(self.duration_bins_weights, self.buckets) if self._is_ready(b)]
             if not ready_buckets:
                 # No bucket has enough data to yield for the last full batch.
                 non_empty_buckets = [b for b in self.buckets if b]
@@ -661,7 +755,10 @@ class DynamicBucketer:
                     ready_buckets = non_empty_buckets
             # Choose a bucket to sample from.
             # We'll only select from the buckets that have a full batch available.
-            return self.rng.choice(ready_buckets)
+            indexes = list(range(0, len(ready_buckets)))
+            idx = random.choices(indexes, weights=_bucket_weights)[0]
+            return ready_buckets[idx]
+            # return self.rng.choice(ready_buckets)
         else:
             # Bucket selection algo 2:
             # * bucket selection has its own independent RNG.
@@ -789,7 +886,7 @@ def pick_at_random(
     rng: random.Random,
     out_indexes_used: list,
 ) -> Generator[Union[Cut, Tuple[Cut, ...]], None, None]:
-    """
+    """at-
     Generator which will yield items in a sequence in a random order.
     It will append the indexes of items yielded during iteration via ``out_used_indexes``.
     """
